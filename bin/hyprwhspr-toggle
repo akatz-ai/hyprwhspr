@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Toggle dictation through its FIFO after the service is ready."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import time
+
+def notify(message):
+    subprocess.run(['notify-send','Dictation',message],check=False)
+
+def main():
+    runtime=Path(os.environ.get('XDG_RUNTIME_DIR',f'/run/user/{os.getuid()}'))
+    with (runtime/'hyprwhspr-toggle.lock').open('w') as lock:
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        credentials=Path(os.environ.get('XDG_DATA_HOME',Path.home()/'.local/share'))/'hyprwhspr/credentials'
+        try:
+            ready=bool(json.loads(credentials.read_text()).get('groq'))
+        except (OSError,ValueError):
+            ready=False
+        if not ready:
+            notify('Run hyprwhspr-groq-setup to finish the local Groq setup.')
+            return
+        if not os.access('/dev/uinput',os.W_OK):
+            notify('Paste injection needs active-seat uinput access. Check the uinput rule and log in again.')
+            return
+        if subprocess.run(['systemctl','--user','start','hyprwhspr.service']).returncode:
+            notify('Could not start hyprwhspr. Check its user-service log.')
+            return
+        config=Path(os.environ.get('XDG_CONFIG_HOME',Path.home()/'.config'))/'hyprwhspr'
+        status=config/'recording_status'
+        action='stop' if status.exists() and status.read_text().strip()=='true' else 'start'
+        # Save the original input window before showing the microphone overlay.
+        # Stopping recording must not overwrite it with the overlay's window.
+        if action=='start':
+            target=runtime/'hyprwhspr-paste-target.json'
+            target.unlink(missing_ok=True)
+            try:
+                focused=subprocess.run(['niri','msg','-j','focused-window'],capture_output=True,text=True,timeout=1)
+                window=json.loads(focused.stdout)
+                if window and window.get('id') is not None:
+                    fd=os.open(target,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
+                    with os.fdopen(fd,'w') as stream:
+                        json.dump({'id':window['id'],'app_id':window.get('app_id'),
+                                   'niri_socket':os.environ.get('NIRI_SOCKET')},stream)
+            except (ValueError,OSError,subprocess.TimeoutExpired):
+                pass
+        control=config/'recording_control'
+        deadline=time.monotonic()+12
+        while time.monotonic()<deadline:
+            try:
+                import stat
+                if not stat.S_ISFIFO(control.stat().st_mode):
+                    time.sleep(0.1)
+                    continue
+                fd=os.open(control,os.O_WRONLY|os.O_NONBLOCK)
+                try:
+                    os.write(fd,(action+'\n').encode())
+                finally:
+                    os.close(fd)
+                return
+            except (FileNotFoundError,BlockingIOError,OSError):
+                time.sleep(0.1)
+        notify('Hyprwhspr did not become ready. Check its user-service log.')
+
+if __name__=='__main__':
+    main()

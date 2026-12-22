@@ -1,0 +1,309 @@
+"""
+MicOSD Runner - Daemon-based wrapper for instant mic-osd overlay.
+
+Spawns mic-osd once in daemon mode, then uses SIGUSR1/SIGUSR2 to show/hide.
+This eliminates subprocess spawn latency on each recording.
+"""
+
+import subprocess
+import signal
+import sys
+import os
+import time
+from ctypes.util import find_library
+from pathlib import Path
+
+# Import PID file path
+try:
+    from ..src.paths import MIC_OSD_PID_FILE
+except ImportError:
+    # Fallback for direct execution
+    from src.paths import MIC_OSD_PID_FILE
+
+
+class MicOSDRunner:
+    """
+    Daemon-based runner for the mic-osd overlay.
+    
+    Spawns mic-osd in daemon mode at init, then signals it to show/hide.
+    """
+    
+    def __init__(self):
+        self._process = None
+        self._mic_osd_dir = Path(__file__).parent
+        self._orphaned_daemon_pid = None  # Track PID when reusing orphaned daemon
+    
+    @staticmethod
+    def is_available() -> bool:
+        """Check if mic-osd can run."""
+        try:
+            import gi
+            gi.require_version('Gtk', '4.0')
+            gi.require_version('Gtk4LayerShell', '1.0')
+            return True
+        except (ImportError, ValueError):
+            return False
+    
+    @staticmethod
+    def get_unavailable_reason() -> str:
+        """Get reason why mic-osd is unavailable."""
+        try:
+            import gi
+            gi.require_version('Gtk', '4.0')
+        except (ImportError, ValueError):
+            return "GTK4 (python-gobject) is not installed"
+        try:
+            gi.require_version('Gtk4LayerShell', '1.0')
+        except (ImportError, ValueError):
+            return "gtk4-layer-shell is not installed"
+        return ""
+
+    def _ready_file(self) -> Path:
+        """Path used by the daemon to report that signal handlers/main loop are ready."""
+        return MIC_OSD_PID_FILE.with_suffix(MIC_OSD_PID_FILE.suffix + ".ready")
+
+    def _pid_is_mic_osd_daemon(self, pid: int) -> bool:
+        """Return True only when a PID file points at an actual mic-osd daemon."""
+        try:
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ")
+        except Exception:
+            return False
+
+        markers = (
+            b"mic_osd.main",
+            b"from mic_osd.main import main",
+            b"mic-osd",
+        )
+        return any(marker in cmdline for marker in markers)
+
+    def _wait_for_daemon_ready(self, timeout: float = 2.0) -> bool:
+        """Wait until the daemon has initialized GTK and installed signal handling."""
+        deadline = time.monotonic() + timeout
+        ready_file = self._ready_file()
+
+        while time.monotonic() < deadline:
+            if self._process is not None and self._process.poll() is not None:
+                return False
+            if ready_file.exists():
+                return True
+            time.sleep(0.02)
+
+        return False
+    
+    def _ensure_daemon(self):
+        """Ensure the daemon process is running."""
+        # Check in-memory reference first
+        if self._process is not None and self._process.poll() is None:
+            return True  # Already running
+
+        # Check PID file for orphaned daemon (from previous crash)
+        if MIC_OSD_PID_FILE.exists():
+            try:
+                pid = int(MIC_OSD_PID_FILE.read_text().strip())
+                # Check if process still exists (signal 0 = existence check)
+                os.kill(pid, 0)
+                if not self._pid_is_mic_osd_daemon(pid):
+                    raise ProcessLookupError(f"PID {pid} is not a mic-osd daemon")
+                print(f"[MIC-OSD] Found orphaned daemon (PID {pid}), reusing it")
+                # Create dummy process reference (we can't use wait() on it)
+                # The actual daemon PID is tracked in _orphaned_daemon_pid
+                self._process = subprocess.Popen(
+                    ['true'],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL
+                )
+                # Note: Cannot override self._process.pid (read-only), so we track it separately
+                self._orphaned_daemon_pid = pid  # Track that we're using an orphaned daemon
+                return True
+            except (ValueError, ProcessLookupError, PermissionError):
+                # Stale PID file, clean it up
+                print("[MIC-OSD] Cleaning up stale PID file")
+                try:
+                    MIC_OSD_PID_FILE.unlink()
+                except Exception:
+                    pass
+
+        # Build the Python code to run
+        lib_dir = self._mic_osd_dir.parent
+        code = f"""
+import sys
+sys.path.insert(0, '{lib_dir}')
+from mic_osd.main import main
+sys.argv = ['mic-osd', '--daemon']
+sys.exit(main())
+"""
+
+        # Set LD_PRELOAD for gtk4-layer-shell
+        env = os.environ.copy()
+        library = find_library('gtk4-layer-shell')
+        if not library:
+            print('[MIC-OSD] GTK4 layer-shell library not found', flush=True)
+            return False
+        env['LD_PRELOAD'] = ' '.join(filter(None, [library, env.get('LD_PRELOAD')]))
+        if env.get('WAYLAND_DISPLAY'):
+            env['GDK_BACKEND'] = 'wayland'
+        ready_file = self._ready_file()
+        env['HYPRWHSPR_MIC_OSD_READY_FILE'] = str(ready_file)
+
+        try:
+            try:
+                ready_file.unlink()
+            except FileNotFoundError:
+                pass
+
+            self._process = subprocess.Popen(
+                ['/usr/bin/python3', '-c', code],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+
+            # Write PID file
+            MIC_OSD_PID_FILE.parent.mkdir(parents=True, exist_ok=True)
+            MIC_OSD_PID_FILE.write_text(str(self._process.pid))
+
+            # Clear orphaned daemon flag since we created a new daemon
+            self._orphaned_daemon_pid = None
+
+            if self._wait_for_daemon_ready():
+                return True
+
+            print(f"[MIC-OSD] Daemon failed to become ready (PID {self._process.pid})", flush=True)
+            try:
+                self._process.terminate()
+            except Exception:
+                pass
+            self._process = None
+            try:
+                MIC_OSD_PID_FILE.unlink()
+            except Exception:
+                pass
+            try:
+                ready_file.unlink()
+            except Exception:
+                pass
+            return False
+        except Exception:
+            self._process = None
+            return False
+    
+    def show(self) -> bool:
+        """Show the mic-osd overlay (instant via signal)."""
+        if not self.is_available():
+            return False
+        
+        if not self._ensure_daemon():
+            return False
+        
+        try:
+            # For orphaned daemons, use the tracked PID
+            pid = self._orphaned_daemon_pid if self._orphaned_daemon_pid is not None else self._process.pid
+            os.kill(pid, signal.SIGUSR1)
+            return True
+        except (ProcessLookupError, OSError):
+            self._process = None
+            self._orphaned_daemon_pid = None
+            return False
+    
+    def hide(self):
+        """Hide the mic-osd overlay (instant via signal)."""
+        if self._process is None:
+            return
+        
+        # For orphaned daemons, check PID directly instead of poll()
+        # (poll() returns exit code of dummy process, not the actual daemon)
+        if self._orphaned_daemon_pid is not None:
+            try:
+                # Verify the orphaned daemon PID is still alive
+                os.kill(self._orphaned_daemon_pid, 0)
+                # PID exists, send hide signal
+                os.kill(self._orphaned_daemon_pid, signal.SIGUSR2)
+                return
+            except (ProcessLookupError, OSError) as e:
+                # Orphaned daemon is dead, clean up and log warning
+                print(f"[MIC-OSD] Orphaned daemon (PID {self._orphaned_daemon_pid}) is dead, cleaning up: {e}", flush=True)
+                self._process = None
+                self._orphaned_daemon_pid = None
+                # Clean up stale PID file
+                if MIC_OSD_PID_FILE.exists():
+                    try:
+                        MIC_OSD_PID_FILE.unlink()
+                    except Exception:
+                        pass
+                return
+        
+        # For normal daemons, verify process is actually alive before signaling
+        if self._process.poll() is not None:
+            # Process is dead, clean up
+            print(f"[MIC-OSD] Daemon process (PID {self._process.pid}) is dead, cleaning up", flush=True)
+            self._process = None
+            self._orphaned_daemon_pid = None
+            # Clean up stale PID file
+            if MIC_OSD_PID_FILE.exists():
+                try:
+                    MIC_OSD_PID_FILE.unlink()
+                except Exception:
+                    pass
+            ready_file = self._ready_file()
+            if ready_file.exists():
+                try:
+                    ready_file.unlink()
+                except Exception:
+                    pass
+            return
+        
+        # Verify process is actually alive before sending signal
+        try:
+            os.kill(self._process.pid, 0)
+        except (ProcessLookupError, OSError) as e:
+            # Process is dead, clean up
+            print(f"[MIC-OSD] Daemon process (PID {self._process.pid}) is dead, cleaning up: {e}", flush=True)
+            self._process = None
+            self._orphaned_daemon_pid = None
+            # Clean up stale PID file
+            if MIC_OSD_PID_FILE.exists():
+                try:
+                    MIC_OSD_PID_FILE.unlink()
+                except Exception:
+                    pass
+            return
+        
+        # Process is alive, send hide signal
+        try:
+            os.kill(self._process.pid, signal.SIGUSR2)
+        except (ProcessLookupError, OSError) as e:
+            print(f"[MIC-OSD] Failed to send SIGUSR2 to daemon (PID {self._process.pid}): {e}", flush=True)
+            self._process = None
+            self._orphaned_daemon_pid = None
+    
+    def stop(self):
+        """Stop the daemon completely."""
+        if self._process is None:
+            return
+
+        try:
+            # For orphaned daemons, use the tracked PID
+            pid = self._orphaned_daemon_pid if self._orphaned_daemon_pid is not None else self._process.pid
+            os.kill(pid, signal.SIGTERM)
+            # Only wait if it's a normal process (not orphaned)
+            if self._orphaned_daemon_pid is None:
+                self._process.wait(timeout=1.0)
+            else:
+                # For orphaned daemons, give it a moment to exit
+                import time
+                time.sleep(0.5)
+        except subprocess.TimeoutExpired:
+            pid = self._orphaned_daemon_pid if self._orphaned_daemon_pid is not None else self._process.pid
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, OSError):
+            pass
+        finally:
+            self._process = None
+            self._orphaned_daemon_pid = None
+            # Clean up PID file
+            if MIC_OSD_PID_FILE.exists():
+                try:
+                    MIC_OSD_PID_FILE.unlink()
+                except Exception:
+                    pass

@@ -1,0 +1,9 @@
+[Unit]
+Description=Private virtual input for Hyprwhspr
+PartOf=hyprwhspr.service
+StopWhenUnneeded=yes
+
+[Service]
+UMask=0077
+ExecStart=/usr/bin/ydotoold --socket-path=%t/hyprwhspr-input.sock --socket-perm=0600
+Restart=on-failure

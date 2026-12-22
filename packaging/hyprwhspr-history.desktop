@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Hyprwhspr History
+Comment=Browse and copy saved dictation
+Exec=hyprwhspr-history-menu
+Icon=audio-input-microphone
+Categories=Utility;Audio;
+Terminal=false

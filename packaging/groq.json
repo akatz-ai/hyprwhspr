@@ -1,0 +1,19 @@
+{
+  "transcription_backend": "rest-api",
+  "rest_endpoint_url": "https://api.groq.com/openai/v1/audio/transcriptions",
+  "rest_api_provider": "groq",
+  "rest_body": {"model": "whisper-large-v3-turbo", "response_format": "json"},
+  "follow_system_default_input": true,
+  "audio_capture_backend": "parec",
+  "use_hypr_bindings": true,
+  "recording_mode": "toggle",
+  "primary_shortcut": "SUPER+D",
+  "paste_mode": "auto",
+  "restore_niri_paste_target": true,
+  "live_preview_enabled": true,
+  "live_preview_window_seconds": 20,
+  "live_preview_refresh_seconds": 2,
+  "history_enabled": true,
+  "history_save_audio": true,
+  "auto_submit": false
+}

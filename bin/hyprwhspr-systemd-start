@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+
+if [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
+    for socket in "$runtime_dir"/wayland-*; do
+        [[ -S "$socket" ]] || continue
+        export WAYLAND_DISPLAY="$(basename "$socket")"
+        break
+    done
+fi
+
+if [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
+    echo "ERROR: no Wayland socket found in $runtime_dir" >&2
+    exit 1
+fi
+
+exec "$HOME/.local/opt/hyprwhspr/bin/hyprwhspr"

@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from datetime import datetime
+from pathlib import Path
+
+
+HOME = Path.home()
+DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", HOME / ".local" / "share")) / "hyprwhspr"
+TRANSCRIPTS_DIR = DATA_DIR / "transcripts"
+FAILURES_DIR = DATA_DIR / "failures"
+PREVIEW_CHUNKS_DIR = DATA_DIR / "preview_chunks"
+
+
+def emit_status():
+    count = len([p for p in TRANSCRIPTS_DIR.glob("*.json") if not p.name.startswith("latest_")])
+    tooltip = f"hyprwhspr transcription history\\n{count} saved final transcript(s)\\n\\nClick: browse/copy history"
+    print(json.dumps({"text": "󰈙", "class": "ready", "tooltip": tooltip}))
+
+
+def load_json(path: Path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def read_text(path):
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return ""
+
+
+def transcript_records():
+    # A killed process may have written only a draft. A successful retry
+    # supersedes a failure with the same recording ID.
+    ids = {p.stem for folder in (TRANSCRIPTS_DIR, FAILURES_DIR)
+           for p in folder.glob("*.json") if not p.name.startswith("latest_")}
+    ids.update(p.stem for p in TRANSCRIPTS_DIR.glob("*.txt") if not p.name.startswith("latest_"))
+    ids.update(p.parent.name for name in ("chunks.txt", "draft.txt")
+               for p in PREVIEW_CHUNKS_DIR.glob("*/" + name))
+    records = []
+    for record_id in sorted(ids, reverse=True):
+        final = TRANSCRIPTS_DIR / (record_id + ".txt")
+        text = read_text(final)
+        folder = TRANSCRIPTS_DIR if text else FAILURES_DIR
+        meta = load_json(folder / (record_id + ".json"))
+        directory = PREVIEW_CHUNKS_DIR / record_id
+        draft = directory / "draft.txt"
+        if not draft.is_file():
+            draft = directory / "chunks.txt"
+        if text:
+            status, path = "success", final
+        else:
+            text = read_text(draft)
+            if not text and not meta:
+                continue
+            status = "draft" if text else "failed"
+            path = draft if text else folder / (record_id + ".txt")
+
+        created_at = meta.get("created_at") or ""
+        try:
+            when = datetime.strptime(record_id, "%Y%m%d-%H%M%S-%f")
+            display_time = when.strftime("%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            display_time = created_at or record_id
+        audio = DATA_DIR / "recordings" / (record_id + ".wav")
+        records.append({
+            "id": record_id, "status": status, "created_at": created_at,
+            "display_time": display_time, "chars": str(len(text)),
+            "preview": " ".join(text.split())[:120], "text": text,
+            "text_path": str(path),
+            "audio_path": meta.get("audio_path") or (str(audio) if audio.exists() else ""),
+            "preview_path": str(draft) if draft.is_file() else "",
+        })
+    return records
+
+
+def current_text(record):
+    # An open browser may outlive several checkpoints or the final pass.
+    final = TRANSCRIPTS_DIR / (record["id"] + ".txt")
+    return read_text(final) or read_text(Path(record["text_path"])) or record["text"]
+
+
+def run_zenity_list(records):
+    cmd = [
+        "zenity", "--list",
+        "--title=hyprwhspr History",
+        "--width=1100",
+        "--height=560",
+        "--print-column=1",
+        "--column=ID",
+        "--column=Status",
+        "--column=When",
+        "--column=Chars",
+        "--column=Preview",
+    ]
+    for record in records:
+        cmd.extend([
+            record["id"],
+            record["status"],
+            record["display_time"],
+            record["chars"],
+            record["preview"],
+        ])
+    result = subprocess.run(cmd, text=True, capture_output=True, check=False)
+    return result.stdout.strip().splitlines()[0] if result.stdout.strip() else ""
+
+
+def run_wofi_list(records):
+    lines = [
+        f'{record["id"]}\t{record["status"]}\t{record["display_time"]}\t{record["preview"]}'
+        for record in records
+    ]
+    result = subprocess.run(
+        ["wofi", "--dmenu", "--prompt", "hyprwhspr history"],
+        input="\n".join(lines),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    selected = result.stdout.strip()
+    return selected.split("\t", 1)[0] if selected else ""
+
+
+def copy_text(text: str):
+    subprocess.run(["wl-copy"], input=text, text=True, check=False)
+    subprocess.run(["notify-send", "hyprwhspr", "Transcript copied"], check=False)
+
+
+def run_gtk_browser(records):
+    try:
+        import gi
+        gi.require_version("Gtk", "4.0")
+        from gi.repository import Gtk, Pango
+    except Exception:
+        return False
+
+    def set_margins(widget, value):
+        widget.set_margin_top(value)
+        widget.set_margin_bottom(value)
+        widget.set_margin_start(value)
+        widget.set_margin_end(value)
+
+    def make_label(text, chars, bold=False):
+        label = Gtk.Label(label=text)
+        label.set_xalign(0)
+        label.set_width_chars(chars)
+        label.set_max_width_chars(chars)
+        label.set_ellipsize(Pango.EllipsizeMode.END)
+        if bold:
+            label.add_css_class("heading")
+        return label
+
+    app = Gtk.Application(application_id="local.hyprwhspr.history")
+
+    def on_activate(application):
+        window = Gtk.ApplicationWindow(application=application)
+        window.set_title("hyprwhspr History")
+        window.set_default_size(1260, 660)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        set_margins(outer, 14)
+        window.set_child(outer)
+
+        title = Gtk.Label(label="hyprwhspr History")
+        title.add_css_class("title-2")
+        title.set_xalign(0)
+        outer.append(title)
+
+        hint = Gtk.Label(label="Copy uses the final transcript when available. Drafts contain the last saved preview and may be incomplete.")
+        hint.set_xalign(0)
+        outer.append(hint)
+
+        header = Gtk.Grid(column_spacing=10)
+        set_margins(header, 4)
+        outer.append(header)
+        for col, (name, chars) in enumerate((
+            ("ID", 20),
+            ("Status", 8),
+            ("When", 19),
+            ("Chars", 7),
+            ("Preview", 72),
+            ("Actions", 14),
+        )):
+            header.attach(make_label(name, chars, bold=True), col, 0, 1, 1)
+
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_vexpand(True)
+        outer.append(scroller)
+
+        listbox = Gtk.ListBox()
+        listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        scroller.set_child(listbox)
+
+        by_row = {}
+
+        def copy_record(record):
+            text = current_text(record)
+            if text:
+                copy_text(text)
+
+        def view_record(record):
+            show_record(record)
+
+        for record in records:
+            row = Gtk.ListBoxRow()
+            row.set_activatable(True)
+            row.set_selectable(True)
+            set_margins(row, 1)
+
+            grid = Gtk.Grid(column_spacing=10)
+            set_margins(grid, 4)
+            row.set_child(grid)
+
+            grid.attach(make_label(record["id"], 20), 0, 0, 1, 1)
+            grid.attach(make_label(record["status"], 8), 1, 0, 1, 1)
+            grid.attach(make_label(record["display_time"], 19), 2, 0, 1, 1)
+            grid.attach(make_label(record["chars"], 7), 3, 0, 1, 1)
+            grid.attach(make_label(record["preview"], 72), 4, 0, 1, 1)
+
+            actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            copy_button = Gtk.Button(label="Copy")
+            copy_button.set_tooltip_text("Copy latest transcript or draft")
+            copy_button.connect("clicked", lambda _button, rec=record: copy_record(rec))
+            view_button = Gtk.Button(label="View")
+            view_button.set_tooltip_text("Open transcript details")
+            view_button.connect("clicked", lambda _button, rec=record: view_record(rec))
+            actions.append(copy_button)
+            actions.append(view_button)
+            grid.attach(actions, 5, 0, 1, 1)
+
+            right_click = Gtk.GestureClick()
+            right_click.set_button(3)
+            right_click.connect("pressed", lambda _gesture, _n, _x, _y, rec=record: copy_record(rec))
+            row.add_controller(right_click)
+
+            by_row[row] = record
+            listbox.append(row)
+
+        listbox.connect("row-activated", lambda _listbox, row: view_record(by_row[row]))
+
+        window.present()
+
+    app.connect("activate", on_activate)
+    app.run([])
+    return True
+
+
+def show_record(record):
+    text = current_text(record)
+    preview_text = ""
+    if record["preview_path"]:
+        try:
+            preview_text = Path(record["preview_path"]).read_text(encoding="utf-8").strip()
+        except Exception:
+            preview_text = ""
+
+    body = [
+        f'ID: {record["id"]}',
+        f'Status: {record["status"]}',
+        f'Created: {record["display_time"]}',
+    ]
+    if record["audio_path"]:
+        body.append(f'Audio: {record["audio_path"]}')
+    if record["preview_path"]:
+        body.append(f'Saved preview: {record["preview_path"]}')
+    body.append("")
+    body.append(text or "[No final transcript text saved]")
+    if preview_text and preview_text != text:
+        body.extend(["", "--- Saved preview ---", "", preview_text])
+
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".txt", delete=False) as tmp:
+        tmp.write("\n".join(body))
+        tmp_path = tmp.name
+
+    try:
+        result = subprocess.run(
+            [
+                "zenity", "--text-info",
+                "--title=hyprwhspr Transcript",
+                "--width=980",
+                "--height=700",
+                f"--filename={tmp_path}",
+                "--ok-label=Close",
+                "--extra-button=Copy Text",
+                "--extra-button=Copy Preview",
+                "--extra-button=Open File",
+            ],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        action = result.stdout.strip()
+        if action == "Copy Text" and text:
+            copy_text(text or preview_text)
+        elif action == "Copy Preview":
+            copy_text(preview_text or text)
+        elif action == "Open File":
+            target = record["text_path"] if Path(record["text_path"]).exists() else tmp_path
+            subprocess.Popen(["xdg-open", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    finally:
+        try:
+            Path(tmp_path).unlink()
+        except Exception:
+            pass
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "status":
+        emit_status()
+        return
+
+    records = transcript_records()
+    if not records:
+        subprocess.run(["notify-send", "hyprwhspr", "No transcript history yet"], check=False)
+        return
+
+    if run_gtk_browser(records):
+        return
+
+    if Path("/usr/bin/zenity").exists():
+        selected_id = run_zenity_list(records)
+    else:
+        selected_id = run_wofi_list(records)
+
+    if not selected_id:
+        return
+
+    by_id = {record["id"]: record for record in records}
+    record = by_id.get(selected_id)
+    if record:
+        show_record(record)
+
+
+if __name__ == "__main__":
+    main()

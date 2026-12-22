@@ -1,0 +1,45 @@
+#!/usr/bin/python3
+"""Configure this user's Groq account without passing a key in argv."""
+import getpass
+import json
+import os
+from pathlib import Path
+import sys
+
+import requests
+
+root = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root / 'lib/src'))
+from credential_manager import get_credential, save_credential
+from paths import CONFIG_FILE
+
+
+def main():
+    os.umask(0o077)
+    defaults = json.loads((root / 'packaging/groq.json').read_text())
+    if CONFIG_FILE.exists():
+        current = json.loads(CONFIG_FILE.read_text())
+        for name in ('rest_endpoint_url', 'rest_api_provider', 'transcription_backend'):
+            if current.get(name) != defaults[name]:
+                sys.exit(f'Existing settings differ. Back up and move {CONFIG_FILE} before switching to Groq.')
+    key = getpass.getpass('Groq API key (Enter keeps the saved key): ').strip() or get_credential('groq')
+    if not key:
+        sys.exit('No key supplied.')
+    try:
+        response = requests.get('https://api.groq.com/openai/v1/models',
+                                headers={'Authorization': 'Bearer ' + key}, timeout=15, allow_redirects=False)
+    except requests.RequestException:
+        sys.exit('Cannot reach Groq. Check internet access and try again.')
+    if response.status_code != 200:
+        sys.exit(f'Groq returned HTTP {response.status_code}. Check your key and retry.')
+    if not save_credential('groq', key):
+        sys.exit('Failed to store the key.')
+    if not CONFIG_FILE.exists():
+        CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with CONFIG_FILE.open('x') as f:
+            json.dump(defaults, f, indent=2)
+    print('Groq configured. Start Hyprwhspr with systemctl --user enable --now hyprwhspr.service')
+
+
+if __name__ == '__main__':
+    main()

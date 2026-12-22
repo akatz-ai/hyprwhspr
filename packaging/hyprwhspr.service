@@ -1,0 +1,18 @@
+[Unit]
+Description=Hyprwhspr Wayland dictation
+After=pipewire-pulse.service wireplumber.service hyprwhspr-input.service
+Wants=pipewire-pulse.service wireplumber.service
+Requires=hyprwhspr-input.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+UMask=0077
+Environment=YDOTOOL_SOCKET=%t/hyprwhspr-input.sock
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/.local/opt/hyprwhspr/bin/hyprwhspr-systemd-start
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
