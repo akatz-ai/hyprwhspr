@@ -4,7 +4,7 @@ Press a shortcut, speak, and press again to paste. This fork of [goodroot/hyprwh
 
 ## How it works
 
-- While you speak, the overlay revises the most recent 20 seconds roughly every 2 seconds. Slow requests skip stale windows. Groq bills overlapping audio, so previews can use substantially more audio time than the recording length.
+- By default, while you speak, the overlay revises the most recent 20 seconds roughly every 2 seconds. Slow requests skip stale windows. Groq bills overlapping audio, so previews can use substantially more audio time than the recording length.
 - On stop, the app requests a final transcription using Whisper Large V3 Turbo. It can retry rate-limited final requests with Whisper Large V3.
 - The history viewer shows final transcripts and the latest saved drafts after an interrupted recording. A draft can be missing the last few words.
 - The app uses the default microphone and pastes without pressing Enter. It recognizes common terminals and the optional claude-waybar VTE dropdown. Neither Waybar nor Codex is required.
@@ -56,11 +56,30 @@ History is also available as **Hyprwhspr History** in your application launcher.
 }
 ```
 
+## Control Groq preview usage
+
+Open **Hyprwhspr History** even if the history is empty. Expand **Groq previews**, adjust the slider or disable **Live previews**, and press **Save**. Changes apply to the next recording without restarting the service.
+
+| Interval | Approximate maximum preview calls per minute |
+| --- | ---: |
+| 2 seconds (default) | 30 |
+| 10 seconds | 6 |
+| 15 seconds | 4 |
+| 30 seconds | 2 |
+| 60 seconds | 1 |
+| Off | 0 |
+
+The first preview waits for a full interval. Longer intervals reduce requests. At intervals over 15 seconds, the default audio window grows to preserve five seconds of overlap. Turning previews off also turns off rolling draft recovery.
+
+**Daily preview cap** limits attempts on this device across recordings and restarts. Zero means unlimited. For a small request allowance, try 30 seconds and a cap of 40, or disable previews entirely. The counter starts with this version, includes failed requests and resets at local midnight. It does not track Groq account usage, other apps, final requests, retries of final requests or audio duration limits. Leave room for final transcriptions. When the cap is reached, recording continues and stopping still requests the final transcript. A Groq HTTP 429 pauses previews for the rest of that recording.
+
+The UI writes `groq-previews.json` in the Hyprwhspr config directory. This takes precedence over `live_preview_enabled` and `live_preview_refresh_seconds` in config.json for Groq. The local `preview-usage.sqlite` counter in the data directory stores only a date and count.
+
 ## Data and settings
 
 Audio is sent to Groq during previews and on completion. Text passes through the clipboard. The API key is stored in a local file with mode 0600, without encryption. Keep the data directory, clipboard history and service logs private. Recordings and transcripts remain on disk until you remove them.
 
-Edit `~/.config/hyprwhspr/config.json` between recordings and restart the service. See [the starter settings](packaging/groq.json). Set `live_preview_enabled` to false for final-only requests, `history_save_audio` to false to skip retaining audio, or `history_enabled` to false to turn off new history. Existing files remain in `~/.local/share/hyprwhspr/`, which also holds the credentials. Standard XDG config and data locations take precedence.
+Edit `~/.config/hyprwhspr/config.json` between recordings and restart the service. See [the starter settings](packaging/groq.json). Set `history_save_audio` to false to skip retaining audio, or `history_enabled` to false to turn off new history. Existing files remain in `~/.local/share/hyprwhspr/`, which also holds the credentials. Standard XDG config and data locations take precedence.
 
 ## Troubleshooting and maintenance
 

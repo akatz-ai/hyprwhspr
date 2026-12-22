@@ -49,6 +49,7 @@ _lock_file = None
 _lock_file_path = None
 
 import rolling_preview
+import preview_settings
 from config_manager import ConfigManager
 from audio_capture import AudioCapture
 from whisper_manager import WhisperManager
@@ -1168,9 +1169,10 @@ class hyprwhsprApp:
 
         self._write_mic_osd_state('recording', preview_text)
 
-    def _start_rolling_preview(self, sample_rate, upstream):
-        interval = max(1, float(self.config.get_setting('live_preview_refresh_seconds', 2)))
-        window = max(interval, float(self.config.get_setting('live_preview_window_seconds', 20)))
+    def _start_rolling_preview(self, sample_rate, upstream, prefs):
+        interval = prefs.seconds
+        # Keep overlap for word joining even with minute-long refresh intervals.
+        window = max(interval + 5, float(self.config.get_setting('live_preview_window_seconds', 20)))
         pending = queue.Queue(maxsize=1)
         self._preview_stop.set()  # Retire a worker left by a failed capture start.
         stop = self._preview_stop = threading.Event()
@@ -1192,11 +1194,28 @@ class hyprwhsprApp:
                     self._preview_chunks = [text]
                     self._write_mic_osd_state('recording', text)
 
+        def permit_request():
+            if stop.is_set():
+                return False
+            try:
+                allowed = preview_settings.reserve(prefs.limit)
+            except preview_settings.STORAGE_ERRORS as exc:
+                print(f'[PREVIEW] Cannot track requests: {exc}', flush=True)
+                allowed = False
+            if not allowed:
+                print('[PREVIEW] Preview budget unavailable. Continuing with final only.', flush=True)
+                stop.set()
+            return allowed and not stop.is_set()
+
+        def transcribe(audio, rate, *, timed):
+            return self.whisper_manager.transcribe_preview_chunk(
+                audio, rate, timed=timed, permit_request=permit_request, on_rate_limit=stop.set)
+
         self._write_mic_osd_state('recording', '')
         self._preview_thread = threading.Thread(
             target=rolling_preview.run, daemon=True,
             args=(pending, stop, sample_rate, interval,
-                  self.whisper_manager.transcribe_preview_chunk, publish))
+                  transcribe, publish))
         self._preview_thread.start()
 
         def callback(chunk):
@@ -1212,18 +1231,22 @@ class hyprwhsprApp:
 
     def _make_live_preview_callback(self, upstream_callback=None):
         """Use rolling Groq previews or independent chunks for other providers."""
-        preview_enabled = (
-            self.config.get_setting('live_preview_enabled', True)
-            and self.config.get_setting('mic_osd_transcript_enabled', True)
-            and normalize_backend(self.config.get_setting('transcription_backend', 'pywhispercpp')) == 'rest-api'
-        )
-
-        if not preview_enabled:
+        if (not self.config.get_setting('mic_osd_transcript_enabled', True)
+                or normalize_backend(self.config.get_setting('transcription_backend', 'pywhispercpp')) != 'rest-api'):
             return upstream_callback
 
         sample_rate = getattr(self.audio_capture, 'sample_rate', 16000)
         if self.config.get_setting('rest_api_provider') == 'groq':
-            return self._start_rolling_preview(sample_rate, upstream_callback)
+            try:
+                prefs = preview_settings.load()
+                if not prefs.enabled or (prefs.limit and preview_settings.used_today() >= prefs.limit):
+                    return upstream_callback
+                return self._start_rolling_preview(sample_rate, upstream_callback, prefs)
+            except preview_settings.STORAGE_ERRORS as exc:
+                print(f'[PREVIEW] Using final only: {exc}', flush=True)
+                return upstream_callback
+        if not self.config.get_setting('live_preview_enabled', True):
+            return upstream_callback
         try:
             chunk_seconds = float(self.config.get_setting('live_preview_chunk_seconds', 10))
         except Exception:

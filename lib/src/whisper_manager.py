@@ -1135,7 +1135,8 @@ class WhisperManager:
             self._last_transcription_error = error_msg
             return ''
 
-    def transcribe_preview_chunk(self, audio_data: np.ndarray, sample_rate: int = 16000, *, timed=False):
+    def transcribe_preview_chunk(self, audio_data: np.ndarray, sample_rate: int = 16000, *, timed=False,
+                                 permit_request=None, on_rate_limit=None):
         """
         Transcribe a short preview chunk for the mic OSD.
 
@@ -1171,9 +1172,13 @@ class WhisperManager:
             wav_bytes = self._numpy_to_wav_bytes(audio_data, sample_rate)
             duration = len(audio_data) / sample_rate
             print(f'[PREVIEW] Audio: {duration:.2f}s @ {sample_rate}Hz, {len(wav_bytes)} bytes', flush=True)
+            if permit_request is not None and not permit_request():
+                return []
             text, _status_code, _error = self._post_rest_transcription(
                 endpoint_url, wav_bytes, headers, data, timeout, label='preview'
             )
+            if _status_code == 429 and on_rate_limit is not None:
+                on_rate_limit()
             return text if timed else text.strip()
         except Exception as e:
             print(f'[PREVIEW] Transcription failed: {e}', flush=True)

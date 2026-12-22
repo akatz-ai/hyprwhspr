@@ -140,6 +140,12 @@ def run_gtk_browser(records):
     except Exception:
         return False
 
+    src = Path(__file__).resolve().parents[1] / 'lib/src'
+    if not (src / 'preview_controls.py').is_file():
+        src = HOME / '.local/opt/hyprwhspr-patched/lib/src'
+    sys.path.insert(0, str(src))
+    import preview_controls
+
     def set_margins(widget, value):
         widget.set_margin_top(value)
         widget.set_margin_bottom(value)
@@ -171,6 +177,7 @@ def run_gtk_browser(records):
         title.add_css_class("title-2")
         title.set_xalign(0)
         outer.append(title)
+        outer.append(preview_controls.build())
 
         hint = Gtk.Label(label="Copy uses the final transcript when available. Drafts contain the last saved preview and may be incomplete.")
         hint.set_xalign(0)
@@ -192,6 +199,11 @@ def run_gtk_browser(records):
         scroller = Gtk.ScrolledWindow()
         scroller.set_vexpand(True)
         outer.append(scroller)
+
+        if not records:
+            scroller.set_child(Gtk.Label(label="Your transcripts will appear here after dictation."))
+            window.present()
+            return
 
         listbox = Gtk.ListBox()
         listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
@@ -316,11 +328,10 @@ def main():
         return
 
     records = transcript_records()
+    if run_gtk_browser(records):
+        return
     if not records:
         subprocess.run(["notify-send", "hyprwhspr", "No transcript history yet"], check=False)
-        return
-
-    if run_gtk_browser(records):
         return
 
     if Path("/usr/bin/zenity").exists():
