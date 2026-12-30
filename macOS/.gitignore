@@ -1,0 +1,5 @@
+.DS_Store
+*.app/
+!Sounds/ping-down.wav
+!Sounds/ping-up.wav
+!Sounds/ping-error.wav

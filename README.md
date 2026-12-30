@@ -1,8 +1,37 @@
-# Hyprwhspr for Wayland
+# Hyprwhspr for Wayland and macOS
 
-Press a shortcut, speak, and press again to paste. This fork of [goodroot/hyprwhspr](https://github.com/goodroot/hyprwhspr) adds rolling Groq previews, recoverable drafts and a history viewer. It runs on Linux with a Wayland desktop. The supported setup here targets Fedora with Niri, PipeWire, systemd user services and GTK 4. Hyprland bindings are included but untested, where the Niri-specific focus restoration is unavailable.
+Press a shortcut, speak, then press it again to paste your words without pressing Enter. This fork of [goodroot/hyprwhspr](https://github.com/goodroot/hyprwhspr) adds rolling Groq previews, recoverable drafts and searchable history on the Mac. Both versions send audio to Groq for transcription.
 
-## How it works
+| Platform | Dictate | History and settings |
+| --- | --- | --- |
+| [macOS on Apple Silicon](#install-on-macos) | ⌘D | Menu bar list icon and microphone |
+| [Fedora with Niri](#install-on-fedora) | Mod+D after setup | Mod+Shift+D or Waybar |
+
+## Install on macOS
+
+Use an Apple Silicon Mac running macOS 15 or later, Xcode 16 or newer or its Command Line Tools, and a [Groq API key](https://console.groq.com/keys). If you need the tools, run `xcode-select --install` and finish the installer first.
+
+From the repository root, build the native menu bar app and open it.
+
+```sh
+cd macOS
+./build.sh
+open "$HOME/Applications/hyprwhspr.app"
+```
+
+The build looks for an Apple Development signing identity. If you don’t have one, use `SIGN_IDENTITY=- ./build.sh` in place of `./build.sh` for a local ad hoc build. macOS may ask you to grant permissions again after rebuilding.
+
+1. In **Settings → Transcription**, enter your Groq key and click **Save to Keychain**.
+2. Click **Allow Microphone** and approve the prompt. For automatic paste, click **Open Accessibility** and enable **hyprwhspr** in System Settings.
+3. Click a blank text field, press **⌘D**, speak, then press **⌘D** again. If focus changes or automatic paste is unavailable, use **⌘V**.
+
+Click the menu bar microphone to start or stop, right-click it for Settings, or click the list icon for History. The app opens at login and takes over ⌘D while running. Live previews run every 10 seconds by default and can increase Groq usage. Audio and transcripts are saved locally by default. See [macOS settings, storage and troubleshooting](macOS/README.md).
+
+## Wayland on Linux
+
+The following sections cover the Linux version. The supported setup targets Fedora with Niri, PipeWire, systemd user services and GTK 4. Hyprland bindings are included but untested, and Niri-specific focus restoration is unavailable there.
+
+### How it works on Wayland
 
 - By default, while you speak, the overlay revises the most recent 20 seconds roughly every 2 seconds. Slow requests skip stale windows. Groq bills overlapping audio, so previews can use substantially more audio time than the recording length.
 - On stop, the app requests a final transcription using Whisper Large V3 Turbo. It can retry rate-limited final requests with Whisper Large V3.
